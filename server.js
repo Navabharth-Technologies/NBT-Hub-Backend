@@ -20549,7 +20549,7 @@ app.get('/api/resignations', verifyToken, async (req, res) => {
 
   const role = (req.user.role || '').toLowerCase();
   const isAdmin = role.includes('hr') || role.includes('admin') || role.includes('human resource') || role.includes('ceo');
-  const isManager = role.includes('manager') || role.includes('lead');
+  const isManager = role.includes('manager') || role.includes('lead') || role.includes('tl');
 
   try {
     const pool = await getPool();
