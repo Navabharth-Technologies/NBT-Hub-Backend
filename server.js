@@ -1037,22 +1037,40 @@ const normalizeApprovalDecision = (value) => {
   if (normalized === 'rejected' || normalized === 'reject') return 'Rejected';
   if (normalized === 'pending' || normalized === 'wait' || normalized === 'waiting') return 'Pending';
   if (normalized === 'revoked' || normalized === 'cancelled' || normalized === 'canceled') return 'Revoked';
+  if (normalized === 'not required' || normalized === 'not_required' || normalized === 'na') return 'Not Required';
   return null;
 };
 
+const requiresTlApproval = (employeeRole = '') => {
+  const compact = String(employeeRole || '').toLowerCase().trim().replace(/\s+/g, '');
+  if (!compact || compact.includes('junior') || compact.includes('intern')) return true;
+
+  const isTLRole =
+    compact === 'teamleader' ||
+    compact === 'tl' ||
+    compact.includes('teamlead') ||
+    compact.includes('leadengineer') ||
+    compact.includes('leadsoftwareengineer');
+
+  return !isTLRole;
+};
+
 const computeOverallResignationStatus = (row = {}) => {
+  const needsTl = typeof row.requires_tl_approval === 'boolean'
+    ? row.requires_tl_approval
+    : requiresTlApproval(row.employee_role || row.role || row.designation || '');
   const tl = String(row.tl_status || 'Pending').trim().toLowerCase();
   const pm = String(row.pm_status || 'Pending').trim().toLowerCase();
   const hr = String(row.hr_status || 'Pending').trim().toLowerCase();
   const overall = String(row.overall_status || '').trim().toLowerCase();
 
-  if (overall === 'revoked' || tl === 'revoked' || pm === 'revoked' || hr === 'revoked') {
+  if (overall === 'revoked' || pm === 'revoked' || hr === 'revoked' || (needsTl && tl === 'revoked')) {
     return 'Revoked';
   }
-  if (tl === 'rejected' || pm === 'rejected' || hr === 'rejected') {
+  if ((needsTl && tl === 'rejected') || pm === 'rejected' || hr === 'rejected') {
     return 'Rejected';
   }
-  if (tl === 'approved' && pm === 'approved' && hr === 'approved') {
+  if ((!needsTl || tl === 'approved') && pm === 'approved' && hr === 'approved') {
     return 'Approved';
   }
   return 'Pending';
@@ -1060,20 +1078,25 @@ const computeOverallResignationStatus = (row = {}) => {
 
 const formatResignationRow = (row) => {
   if (!row) return row;
-  const tl_status = normalizeApprovalDecision(row.tl_status) || 'Pending';
+  const needsTl = typeof row.requires_tl_approval === 'boolean'
+    ? row.requires_tl_approval
+    : requiresTlApproval(row.employee_role || row.role || row.designation || '');
+  const tl_status = needsTl ? (normalizeApprovalDecision(row.tl_status) || 'Pending') : 'Not Required';
   const pm_status = normalizeApprovalDecision(row.pm_status) || 'Pending';
   const hr_status = normalizeApprovalDecision(row.hr_status) || 'Pending';
   const overall_status = computeOverallResignationStatus({
     ...row,
     tl_status,
     pm_status,
-    hr_status
+    hr_status,
+    requires_tl_approval: needsTl
   });
   return {
     ...row,
     tl_status,
     pm_status,
     hr_status,
+    requires_tl_approval: needsTl,
     overall_status,
     status: overall_status
   };
@@ -1092,20 +1115,23 @@ const classifyApproverRole = (rawRole) => {
 
 const checkAndDeactivateUser = async (poolOrTx, employeeId) => {
   try {
-    // All 3 mandatory approvals (TL, PM, and HR) must be completed before offboarding
+    // Check all mandatory approvals for employee's hierarchy (TL->PM->HR for standard employees, PM->HR for TL+)
     const checkRes = await poolOrTx.request()
       .input('empId', sql.Int, employeeId)
       .query(`
-        SELECT TOP 1 id
-        FROM resignations
-        WHERE employee_id = @empId
-          AND tl_status = 'Approved'
-          AND pm_status = 'Approved'
-          AND hr_status = 'Approved'
-          AND ISNULL(overall_status, '') <> 'Revoked'
+        SELECT r.id, r.tl_status, r.pm_status, r.hr_status, r.overall_status, u.role AS employee_role
+        FROM resignations r
+        LEFT JOIN users u ON r.employee_id = u.id
+        WHERE r.employee_id = @empId
+          AND r.pm_status = 'Approved'
+          AND r.hr_status = 'Approved'
+          AND ISNULL(r.overall_status, '') <> 'Revoked'
       `);
 
-    if (checkRes.recordset.length === 0) {
+    const hasFullyApproved = (checkRes.recordset || []).some(
+      (row) => computeOverallResignationStatus(row) === 'Approved'
+    );
+    if (!hasFullyApproved) {
       return false;
     }
 
@@ -1136,34 +1162,38 @@ const checkAndDeactivateUser = async (poolOrTx, employeeId) => {
 
 const checkAndReactivateUserIfResignationDeleted = async (poolOrTx, employeeId) => {
   try {
-    // Only keep Resigned if a 3-level approved resignation still exists
+    // Only keep Resigned if a fully approved resignation still exists for the employee's hierarchy
     const checkRes = await poolOrTx.request()
       .input('empId', sql.Int, employeeId)
       .query(`
-        SELECT TOP 1 id
-        FROM resignations
-        WHERE employee_id = @empId
-          AND tl_status = 'Approved'
-          AND pm_status = 'Approved'
-          AND hr_status = 'Approved'
-          AND ISNULL(overall_status, '') <> 'Revoked'
+        SELECT r.id, r.tl_status, r.pm_status, r.hr_status, r.overall_status, u.role AS employee_role
+        FROM resignations r
+        LEFT JOIN users u ON r.employee_id = u.id
+        WHERE r.employee_id = @empId
+          AND r.pm_status = 'Approved'
+          AND r.hr_status = 'Approved'
+          AND ISNULL(r.overall_status, '') <> 'Revoked'
       `);
+    const stillApproved = (checkRes.recordset || []).some(
+      (row) => computeOverallResignationStatus(row) === 'Approved'
+    );
+    if (stillApproved) {
+      return false;
+    }
 
-    if (checkRes.recordset.length === 0) {
-      const reactivateRes = await poolOrTx.request()
-        .input('userId', sql.Int, employeeId)
-        .query("UPDATE users SET status = 'Active' WHERE id = @userId AND status = 'Resigned'");
+    const reactivateRes = await poolOrTx.request()
+      .input('userId', sql.Int, employeeId)
+      .query("UPDATE users SET status = 'Active' WHERE id = @userId AND status = 'Resigned'");
 
-      const cacheKey = `employee_${employeeId}`;
-      tokenVersionCache.delete(cacheKey);
+    const cacheKey = `employee_${employeeId}`;
+    tokenVersionCache.delete(cacheKey);
 
-      allUsersCache = null;
-      lastAllUsersCacheUpdate = 0;
+    allUsersCache = null;
+    lastAllUsersCacheUpdate = 0;
 
-      if ((reactivateRes.rowsAffected?.[0] || 0) > 0) {
-        console.log(`[OFFBOARDING] Reactivated employee ID ${employeeId} because approved 3-level resignation was removed or altered.`);
-        return true;
-      }
+    if ((reactivateRes.rowsAffected?.[0] || 0) > 0) {
+      console.log(`[OFFBOARDING] Reactivated employee ID ${employeeId} because approved resignation was removed or altered.`);
+      return true;
     }
     return false;
   } catch (err) {
@@ -16873,14 +16903,30 @@ const handleResignationReview = async (req, res) => {
         return res.status(400).json({ error: 'No valid review fields provided for your role.' });
       }
 
-      const nextTL = actorRole === 'TL' && normalizedDecision ? normalizedDecision : (resignation.tl_status || 'Pending');
+      const roleCheckRes = await new sql.Request(transaction)
+        .input('empId', sql.Int, resignation.employee_id)
+        .query('SELECT role FROM users WHERE id = @empId');
+      const employeeRole = roleCheckRes.recordset[0]?.role || resignation.employee_role || resignation.role || '';
+      const needsTl = requiresTlApproval(employeeRole);
+
+      if (actorRole === 'TL' && approverId && Number(resignation.employee_id) === Number(approverId)) {
+        await transaction.rollback();
+        return res.status(403).json({ error: 'A Team Leader cannot approve or reject their own resignation.' });
+      }
+      if (actorRole === 'TL' && !needsTl) {
+        await transaction.rollback();
+        return res.status(403).json({ error: 'TL approval is not required for this resignation.' });
+      }
+
+      const nextTL = !needsTl ? 'Not Required' : (actorRole === 'TL' && normalizedDecision ? normalizedDecision : (resignation.tl_status || 'Pending'));
       const nextPM = actorRole === 'PM' && normalizedDecision ? normalizedDecision : (resignation.pm_status || 'Pending');
       const nextHR = actorRole === 'HR' && normalizedDecision ? normalizedDecision : (resignation.hr_status || 'Pending');
       const nextOverall = computeOverallResignationStatus({
         tl_status: nextTL,
         pm_status: nextPM,
         hr_status: nextHR,
-        overall_status: resignation.overall_status
+        overall_status: resignation.overall_status,
+        requires_tl_approval: needsTl
       });
 
       sets.push('overall_status = @overallStatus');
@@ -16894,7 +16940,7 @@ const handleResignationReview = async (req, res) => {
       // Fetch updated row for consistent response and notifications
       const statusRes = await new sql.Request(transaction)
         .input('id', sql.Int, id)
-        .query('SELECT * FROM resignations WHERE id = @id');
+        .query('SELECT r.*, u.role AS employee_role FROM resignations r LEFT JOIN users u ON r.employee_id = u.id WHERE r.id = @id');
 
       const updatedRow = statusRes.recordset[0];
       if (updatedRow) {
@@ -17006,10 +17052,15 @@ app.post('/api/resignations', verifyToken, async (req, res) => {
     // Check if employee already has a pending or finalized active resignation (not rejected/revoked)
     const existingRows = await pool.request()
       .input('userId', sql.Int, userId)
-      .query('SELECT id, tl_status, pm_status, hr_status, overall_status FROM resignations WHERE employee_id = @userId');
+      .query(`
+        SELECT r.id, r.tl_status, r.pm_status, r.hr_status, r.overall_status, u.role AS employee_role
+        FROM resignations r
+        LEFT JOIN users u ON r.employee_id = u.id
+        WHERE r.employee_id = @userId
+      `);
 
     const hasActiveOrPending = existingRows.recordset.some(row => {
-      const st = computeOverallResignationStatus(row);
+      const st = computeOverallResignationStatus({ employee_role: req.user?.role, ...row });
       return st === 'Pending' || st === 'Approved';
     });
 
@@ -17023,15 +17074,18 @@ app.post('/api/resignations', verifyToken, async (req, res) => {
       .query('SELECT u.name, u.reporting_manager_id, u.role, m.reporting_manager_id as hierarchy_pm_id FROM users u LEFT JOIN users m ON u.reporting_manager_id = m.id WHERE u.id = @userId');
     const employee = empResult.recordset[0] || { name: 'An Employee' };
 
+    const initialTlStatus = requiresTlApproval(employee.role || req.user?.role || '') ? 'Pending' : 'Not Required';
+
     await pool.request()
       .input('employee_id', sql.Int, userId)
       .input('resignation_date', sql.Date, resignation_date)
       .input('last_working_day', sql.Date, last_working_day)
       .input('reason', sql.NVarChar, reason)
       .input('letter_content', sql.NVarChar, letter_content)
+      .input('tl_status', sql.NVarChar, initialTlStatus)
       .query(`
         INSERT INTO resignations (employee_id, resignation_date, last_working_day, reason, letter_content, tl_status, pm_status, hr_status, overall_status)
-        VALUES (@employee_id, @resignation_date, @last_working_day, @reason, @letter_content, 'Pending', 'Pending', 'Pending', 'Pending')
+        VALUES (@employee_id, @resignation_date, @last_working_day, @reason, @letter_content, @tl_status, 'Pending', 'Pending', 'Pending')
       `);
 
     // Notify employee themselves
@@ -17098,7 +17152,7 @@ app.get('/api/resignations/my', verifyToken, async (req, res) => {
     const pool = await getPool();
     const result = await pool.request()
       .input('userId', sql.Int, userId)
-      .query('SELECT * FROM resignations WHERE employee_id = @userId ORDER BY created_at DESC');
+      .query('SELECT r.*, u.role AS employee_role FROM resignations r LEFT JOIN users u ON r.employee_id = u.id WHERE r.employee_id = @userId ORDER BY r.created_at DESC');
     res.json(result.recordset.map(formatResignationRow));
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch personal resignation history' });
