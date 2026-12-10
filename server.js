@@ -16799,10 +16799,12 @@ const handleResignationReview = async (req, res) => {
       const checkRes = await new sql.Request(transaction)
         .input('id', sql.Int, id)
         .query(`
-          SELECT id, employee_id, tl_status, pm_status, hr_status, overall_status,
-                 reporting_manager_remark, project_manager_remark, hr_remark, reviewed_by_tl
-          FROM resignations WITH (UPDLOCK, ROWLOCK)
-          WHERE id = @id
+          SELECT r.id, r.employee_id, r.tl_status, r.pm_status, r.hr_status, r.overall_status,
+                 r.reporting_manager_remark, r.project_manager_remark, r.hr_remark, r.reviewed_by_tl,
+                 u.role AS employee_role
+          FROM resignations r WITH (UPDLOCK, ROWLOCK)
+          LEFT JOIN users u ON r.employee_id = u.id
+          WHERE r.id = @id
         `);
 
       if (checkRes.recordset.length === 0) {
@@ -16812,7 +16814,11 @@ const handleResignationReview = async (req, res) => {
 
       const resignation = checkRes.recordset[0];
       const employeeId = resignation.employee_id;
-      const currentOverall = computeOverallResignationStatus(resignation);
+      const needsTl = requiresTlApproval(resignation.employee_role || resignation.role || '');
+      const currentOverall = computeOverallResignationStatus({
+        ...resignation,
+        requires_tl_approval: needsTl
+      });
 
       if (currentOverall === 'Revoked') {
         await transaction.rollback();
@@ -16821,10 +16827,40 @@ const handleResignationReview = async (req, res) => {
 
       if (currentOverall === 'Approved' && normalizedDecision) {
         await transaction.rollback();
-        return res.status(409).json({ error: 'This resignation has already been finally approved by TL, PM, and HR.' });
+        return res.status(409).json({
+          error: needsTl
+            ? 'This resignation has already been finally approved by TL, PM, and HR.'
+            : 'This resignation has already been finally approved by PM and HR.'
+        });
       }
 
       const approverId = sanitizeNumericId(req.user?.id) || null;
+      if (actorRole === 'TL' && approverId && Number(resignation.employee_id) === Number(approverId)) {
+        await transaction.rollback();
+        return res.status(403).json({ error: 'A Team Leader cannot approve or reject their own resignation.' });
+      }
+      if (actorRole === 'TL' && !needsTl) {
+        await transaction.rollback();
+        return res.status(403).json({ error: 'TL approval is not required for this resignation.' });
+      }
+
+      const currentTlNorm = String(resignation.tl_status || 'Pending').trim().toLowerCase();
+      const currentPmNorm = String(resignation.pm_status || 'Pending').trim().toLowerCase();
+      if (actorRole === 'PM' && normalizedDecision === 'Approved' && needsTl && currentTlNorm !== 'approved') {
+        await transaction.rollback();
+        return res.status(400).json({ error: 'TL approval is required before PM approval.' });
+      }
+      if (actorRole === 'HR' && normalizedDecision === 'Approved') {
+        if (needsTl && currentTlNorm !== 'approved') {
+          await transaction.rollback();
+          return res.status(400).json({ error: 'Both TL and PM must approve before HR final approval.' });
+        }
+        if (currentPmNorm !== 'approved') {
+          await transaction.rollback();
+          return res.status(400).json({ error: 'PM must approve before HR final approval.' });
+        }
+      }
+
       const approverName = req.user?.name || actorRole;
 
       const request = new sql.Request(transaction).input('id', sql.Int, id);
@@ -16901,21 +16937,6 @@ const handleResignationReview = async (req, res) => {
       if (sets.length <= 1) {
         await transaction.rollback();
         return res.status(400).json({ error: 'No valid review fields provided for your role.' });
-      }
-
-      const roleCheckRes = await new sql.Request(transaction)
-        .input('empId', sql.Int, resignation.employee_id)
-        .query('SELECT role FROM users WHERE id = @empId');
-      const employeeRole = roleCheckRes.recordset[0]?.role || resignation.employee_role || resignation.role || '';
-      const needsTl = requiresTlApproval(employeeRole);
-
-      if (actorRole === 'TL' && approverId && Number(resignation.employee_id) === Number(approverId)) {
-        await transaction.rollback();
-        return res.status(403).json({ error: 'A Team Leader cannot approve or reject their own resignation.' });
-      }
-      if (actorRole === 'TL' && !needsTl) {
-        await transaction.rollback();
-        return res.status(403).json({ error: 'TL approval is not required for this resignation.' });
       }
 
       const nextTL = !needsTl ? 'Not Required' : (actorRole === 'TL' && normalizedDecision ? normalizedDecision : (resignation.tl_status || 'Pending'));
