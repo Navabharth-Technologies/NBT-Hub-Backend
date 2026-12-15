@@ -2605,16 +2605,64 @@ app.get('/api/profile/manager', async (req, res) => {
   }
 });
 
+// Helper: CTE resolving normalized team names where @userId is the active Team Lead (mirrors /api/teams lead resolution)
+const buildLedTeamsCte = (userIdParam = '@userId') => `
+  WITH LedTeams AS (
+    SELECT LOWER(LTRIM(RTRIM(team))) AS norm_team
+    FROM (
+      SELECT id, team,
+        ROW_NUMBER() OVER (
+          PARTITION BY LOWER(LTRIM(RTRIM(team))) ORDER BY
+            CASE
+              WHEN role LIKE '%Superadmin%' THEN 1
+              WHEN role LIKE '%Manager%' THEN 2
+              WHEN role LIKE '%Lead%' OR UPPER(LTRIM(RTRIM(ISNULL(role, '')))) = 'TL' THEN 3
+              ELSE 4
+            END ASC,
+            id ASC
+        ) AS rn
+      FROM users WITH (NOLOCK)
+      WHERE team IS NOT NULL AND LTRIM(RTRIM(team)) <> '' AND status = 'Active'
+        AND (role LIKE '%Lead%' OR role LIKE '%Manager%' OR role LIKE '%Superadmin%' OR UPPER(LTRIM(RTRIM(ISNULL(role, '')))) = 'TL')
+    ) ranked
+    WHERE rn = 1 AND id = ${userIdParam}
+  )
+`;
+
+// Helper: Fetch active direct subordinates and active PM-assigned team members led by @userId
+const getActiveSubordinatesForManager = async (pool, userId) => {
+  const result = await pool.request()
+    .input('userId', sql.Int, userId)
+    .query(`
+      ${buildLedTeamsCte('@userId')}
+      SELECT u.id, u.name, u.role, u.profile_picture, u.team, u.status
+      FROM users u WITH (NOLOCK)
+      WHERE u.status = 'Active'
+        AND u.id <> @userId
+        AND (
+          u.reporting_manager_id = @userId
+          OR (
+            u.team IS NOT NULL
+            AND LTRIM(RTRIM(u.team)) <> ''
+            AND EXISTS (
+              SELECT 1 FROM LedTeams lt
+              WHERE lt.norm_team = LOWER(LTRIM(RTRIM(u.team)))
+            )
+          )
+        )
+      ORDER BY u.name ASC
+    `);
+  return result.recordset;
+};
+
 // 3B. Get Subordinates (Team Synergy View)
 // Support both /api/subordinates (uses authenticated user) and /api/subordinates/:userId
 app.get('/api/subordinates', verifyToken, async (req, res) => {
   const userId = req.user.id;
   try {
     let pool = await getPool();
-    const result = await pool.request()
-      .input('userId', sql.Int, userId)
-      .query("SELECT id, name, role, profile_picture, team, status FROM users WHERE reporting_manager_id = @userId AND status = 'Active'");
-    res.json(result.recordset);
+    const subordinates = await getActiveSubordinatesForManager(pool, userId);
+    res.json(subordinates);
   } catch (err) {
     console.error('Failed to fetch subordinates:', err);
     res.status(500).json({ error: 'Failed to extract team synergy matrix' });
@@ -2625,10 +2673,8 @@ app.get('/api/subordinates/:userId', verifyToken, async (req, res) => {
   const userId = sanitizeNumericId(req.params.userId);
   try {
     let pool = await getPool();
-    const result = await pool.request()
-      .input('userId', sql.Int, userId)
-      .query("SELECT id, name, role, profile_picture, team, status FROM users WHERE reporting_manager_id = @userId AND status = 'Active'");
-    res.json(result.recordset);
+    const subordinates = await getActiveSubordinatesForManager(pool, userId);
+    res.json(subordinates);
   } catch (err) {
     console.error('Failed to fetch subordinates:', err);
     res.status(500).json({ error: 'Failed to extract team synergy matrix' });
@@ -5791,6 +5837,7 @@ const getTaskUpdatesHandler = async (req, res) => {
     const offset = (p - 1) * l;
 
     let baseQuery = `
+      ${!isNaN(cleanUserId) ? buildLedTeamsCte('@userId') : ''}
       SELECT t.*, COALESCE(t.user_name, u.name) as userName, COALESCE(t.user_role, u.role) as userRole, t.team 
       FROM task_updates t 
       LEFT JOIN users u ON u.id = t.employee_id 
@@ -5802,7 +5849,19 @@ const getTaskUpdatesHandler = async (req, res) => {
     request.input('limit', sql.Int, l);
 
     if (!isNaN(cleanUserId)) {
-      baseQuery += ' AND (t.employee_id = @userId OR u.reporting_manager_id = @userId)';
+      baseQuery += ` AND (
+        t.employee_id = @userId
+        OR (u.reporting_manager_id = @userId AND u.status = 'Active')
+        OR (
+          u.status = 'Active'
+          AND u.team IS NOT NULL
+          AND LTRIM(RTRIM(u.team)) <> ''
+          AND EXISTS (
+            SELECT 1 FROM LedTeams lt
+            WHERE lt.norm_team = LOWER(LTRIM(RTRIM(u.team)))
+          )
+        )
+      )`;
       request.input('userId', sql.Int, cleanUserId);
     } else if (!isNaN(cleanManagerId)) {
       baseQuery += ' AND u.reporting_manager_id = @managerId';
