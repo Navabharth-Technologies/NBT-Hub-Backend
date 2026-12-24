@@ -1036,6 +1036,7 @@ const normalizeApprovalDecision = (value) => {
   if (normalized === 'approved' || normalized === 'approve') return 'Approved';
   if (normalized === 'rejected' || normalized === 'reject') return 'Rejected';
   if (normalized === 'pending' || normalized === 'wait' || normalized === 'waiting') return 'Pending';
+  if (normalized === 'withdrawn' || normalized === 'withdraw') return 'Withdrawn';
   if (normalized === 'revoked' || normalized === 'cancelled' || normalized === 'canceled') return 'Revoked';
   if (normalized === 'not required' || normalized === 'not_required' || normalized === 'na') return 'Not Required';
   return null;
@@ -1064,6 +1065,9 @@ const computeOverallResignationStatus = (row = {}) => {
   const hr = String(row.hr_status || 'Pending').trim().toLowerCase();
   const overall = String(row.overall_status || '').trim().toLowerCase();
 
+  if (overall === 'withdrawn') {
+    return 'Withdrawn';
+  }
   if (overall === 'revoked' || pm === 'revoked' || hr === 'revoked' || (needsTl && tl === 'revoked')) {
     return 'Revoked';
   }
@@ -1125,7 +1129,7 @@ const checkAndDeactivateUser = async (poolOrTx, employeeId) => {
         WHERE r.employee_id = @empId
           AND r.pm_status = 'Approved'
           AND r.hr_status = 'Approved'
-          AND ISNULL(r.overall_status, '') <> 'Revoked'
+          AND ISNULL(r.overall_status, '') NOT IN ('Revoked', 'Withdrawn')
       `);
 
     const hasFullyApproved = (checkRes.recordset || []).some(
@@ -1172,7 +1176,7 @@ const checkAndReactivateUserIfResignationDeleted = async (poolOrTx, employeeId) 
         WHERE r.employee_id = @empId
           AND r.pm_status = 'Approved'
           AND r.hr_status = 'Approved'
-          AND ISNULL(r.overall_status, '') <> 'Revoked'
+          AND ISNULL(r.overall_status, '') NOT IN ('Revoked', 'Withdrawn')
       `);
     const stillApproved = (checkRes.recordset || []).some(
       (row) => computeOverallResignationStatus(row) === 'Approved'
@@ -16804,6 +16808,311 @@ app.get('/api/employee/:id/documents', verifyToken, async (req, res) => {
 
 // --- RESIGNATION TRACKING SYSTEM --- //
 
+const hasTableColumn = async (poolOrTx, tableName, columnName) => {
+  try {
+    const res = await new sql.Request(poolOrTx)
+      .input('tbl', sql.NVarChar, tableName)
+      .input('col', sql.NVarChar, columnName)
+      .query('SELECT COL_LENGTH(@tbl, @col) AS colLen');
+    return res.recordset?.[0]?.colLen !== null && res.recordset?.[0]?.colLen !== undefined;
+  } catch (_) {
+    return false;
+  }
+};
+
+const getResignationManagerRecipients = async (poolOrTx, targetEmpId, excludeUserId) => {
+  const empResult = await new sql.Request(poolOrTx)
+    .input('userId', sql.Int, targetEmpId)
+    .query('SELECT u.name, u.reporting_manager_id, u.role, m.reporting_manager_id as hierarchy_pm_id FROM users u LEFT JOIN users m ON u.reporting_manager_id = m.id WHERE u.id = @userId');
+
+  const employee = empResult.recordset?.[0] || { name: 'An Employee' };
+  const managerId = employee.reporting_manager_id || null;
+
+  const keyPersonnelResult = await new sql.Request(poolOrTx).query(`
+    SELECT id, role
+    FROM users WITH (NOLOCK)
+    WHERE role LIKE '%CEO%'
+       OR role LIKE '%Founder%'
+       OR role LIKE '%Project Manager%'
+       OR role LIKE '%PM%'
+  `);
+
+  let defaultPmId = null;
+  (keyPersonnelResult.recordset || []).forEach(u => {
+    const r = (u.role || '').toLowerCase();
+    if (r.includes('project manager') || r === 'pm') defaultPmId = u.id;
+  });
+
+  const normalizedRole = (employee.role || '').toLowerCase();
+  const isEmpTL = normalizedRole.includes('lead') || normalizedRole.includes('tl');
+  const projectManagerId = isEmpTL ? managerId : (employee.hierarchy_pm_id || defaultPmId);
+
+  const authResult = await new sql.Request(poolOrTx).query(`
+    SELECT id FROM users
+    WHERE role LIKE '%HR%'
+       OR role LIKE '%Human Resource%'
+       OR role LIKE '%CEO%'
+       OR role LIKE '%Founder%'
+       OR role LIKE '%Admin%'
+       OR role LIKE '%Super%'
+  `);
+  const ccIds = (authResult.recordset || []).map(u => u.id);
+
+  const recipients = Array.from(new Set([managerId, projectManagerId, ...ccIds]))
+    .filter(mId => mId && Number(mId) !== Number(excludeUserId) && Number(mId) !== Number(targetEmpId));
+
+  return { employeeName: employee.name || 'An Employee', employee, recipients };
+};
+
+const insertResignationNotification = async (poolOrTx, targetUserId, message, resignationId, hasResignationIdCol) => {
+  const req = new sql.Request(poolOrTx)
+    .input('uid', sql.Int, targetUserId)
+    .input('msg', sql.NVarChar, message);
+  if (hasResignationIdCol && resignationId) {
+    req.input('resId', sql.Int, resignationId);
+    await req.query(
+      "INSERT INTO notifications (target_user_id, message, type, is_read, created_at, resignation_id) VALUES (@uid, @msg, 'Resignation', 0, GETDATE(), @resId)"
+    );
+  } else {
+    await req.query(
+      "INSERT INTO notifications (target_user_id, message, type, is_read, created_at) VALUES (@uid, @msg, 'Resignation', 0, GETDATE())"
+    );
+  }
+};
+
+const isEmployeeInManagerHierarchy = async (poolOrTx, managerId, employeeId) => {
+  const res = await new sql.Request(poolOrTx)
+    .input('managerId', sql.Int, managerId)
+    .input('empId', sql.Int, employeeId)
+    .query(`
+      SELECT TOP 1 u.id
+      FROM users u
+      WHERE u.id = @empId
+        AND (
+          u.reporting_manager_id = @managerId
+          OR u.reporting_manager_id IN (SELECT id FROM users WHERE reporting_manager_id = @managerId)
+        )
+    `);
+  return (res.recordset || []).length > 0;
+};
+
+const handleResignationCancellation = async (req, res, mode) => {
+  const resignationId = sanitizeNumericId(req.params?.id);
+  if (!resignationId) {
+    return res.status(400).json({ error: 'Invalid resignation ID.' });
+  }
+
+  const rawReason =
+    req.body?.reason ??
+    req.body?.withdrawReason ??
+    req.body?.withdraw_reason ??
+    req.body?.revokeReason ??
+    req.body?.revoke_reason ??
+    '';
+  const reason = String(rawReason || '').trim();
+  if (!reason) {
+    return res.status(400).json({ error: 'Please provide a reason.' });
+  }
+
+  const actorId = sanitizeNumericId(req.user?.id);
+  if (!actorId) {
+    return res.status(401).json({ error: 'Unauthorized: Valid user context required.' });
+  }
+
+  const actorRole = mode === 'WITHDRAW' ? 'EMPLOYEE' : classifyApproverRole(req.user?.role);
+  if (mode === 'REVOKE' && !actorRole) {
+    return res.status(403).json({ error: 'Unauthorized: TL, PM, or HR role required to revoke resignations.' });
+  }
+
+  try {
+    const pool = await getPool();
+    const transaction = new sql.Transaction(pool);
+    await transaction.begin();
+
+    try {
+      const checkRes = await new sql.Request(transaction)
+        .input('id', sql.Int, resignationId)
+        .query(`
+          SELECT r.*, u.status AS employee_status, u.name AS employee_name, u.role AS employee_role, u.reporting_manager_id
+          FROM resignations r WITH (UPDLOCK, ROWLOCK)
+          LEFT JOIN users u ON r.employee_id = u.id
+          WHERE r.id = @id
+        `);
+
+      if (checkRes.recordset.length === 0) {
+        await transaction.rollback();
+        return res.status(404).json({ error: 'Resignation record not found.' });
+      }
+
+      const resignation = checkRes.recordset[0];
+      const employeeId = sanitizeNumericId(resignation.employee_id);
+
+      if (mode === 'WITHDRAW' && Number(employeeId) !== Number(actorId)) {
+        await transaction.rollback();
+        return res.status(403).json({ error: 'Unauthorized: Only the resignation owner can withdraw this request.' });
+      }
+      if (mode === 'REVOKE' && Number(employeeId) === Number(actorId)) {
+        await transaction.rollback();
+        return res.status(403).json({ error: 'You cannot revoke your own resignation. Use Withdraw Resignation instead.' });
+      }
+
+      const needsTl = typeof resignation.requires_tl_approval === 'boolean'
+        ? resignation.requires_tl_approval
+        : requiresTlApproval(resignation.employee_role || resignation.role || '');
+      const currentOverall = computeOverallResignationStatus({
+        ...resignation,
+        requires_tl_approval: needsTl
+      });
+      const empStatusLower = String(resignation.employee_status || '').trim().toLowerCase();
+
+      if (currentOverall === 'Approved' || ['resigned', 'relieved', 'former', 'terminated'].includes(empStatusLower)) {
+        await transaction.rollback();
+        return res.status(409).json({ error: 'Finalized or approved resignations cannot be withdrawn or revoked.' });
+      }
+
+      const exitCheck = await new sql.Request(transaction)
+        .input('resId', sql.Int, resignationId)
+        .query('SELECT TOP 1 id FROM exit_formalities WHERE resignation_id = @resId');
+      if ((exitCheck.recordset || []).length > 0) {
+        await transaction.rollback();
+        return res.status(409).json({ error: 'Cannot cancel a resignation after Exit Formalities have been recorded.' });
+      }
+
+      if (currentOverall === 'Withdrawn' || currentOverall === 'Revoked') {
+        await transaction.rollback();
+        return res.status(409).json({ error: `This resignation request is already ${currentOverall.toLowerCase()}.` });
+      }
+      if (currentOverall === 'Rejected') {
+        await transaction.rollback();
+        return res.status(409).json({ error: 'Rejected resignations cannot be withdrawn or revoked.' });
+      }
+      if (currentOverall !== 'Pending') {
+        await transaction.rollback();
+        return res.status(409).json({ error: 'Only pending resignation requests can be cancelled.' });
+      }
+
+      const tlNorm = String(resignation.tl_status || 'Pending').trim().toLowerCase();
+      const pmNorm = String(resignation.pm_status || 'Pending').trim().toLowerCase();
+      const hrNorm = String(resignation.hr_status || 'Pending').trim().toLowerCase();
+
+      if (mode === 'REVOKE') {
+        if (actorRole === 'TL') {
+          if (!needsTl) {
+            await transaction.rollback();
+            return res.status(403).json({ error: 'Team Leader review is not applicable for this resignation.' });
+          }
+          const inHierarchy = await isEmployeeInManagerHierarchy(transaction, actorId, employeeId);
+          if (!inHierarchy) {
+            await transaction.rollback();
+            return res.status(403).json({ error: 'Unauthorized: You can only revoke resignations for your reporting team.' });
+          }
+          if (pmNorm !== 'pending' || hrNorm !== 'pending') {
+            await transaction.rollback();
+            return res.status(409).json({ error: 'Cannot revoke after PM or HR review has been recorded.' });
+          }
+        } else if (actorRole === 'PM') {
+          if (classifyApproverRole(resignation.employee_role) === 'HR') {
+            await transaction.rollback();
+            return res.status(403).json({ error: 'Unauthorized: Project Manager cannot revoke HR resignations.' });
+          }
+          const inHierarchy = await isEmployeeInManagerHierarchy(transaction, actorId, employeeId);
+          if (!inHierarchy) {
+            await transaction.rollback();
+            return res.status(403).json({ error: 'Unauthorized: You can only revoke resignations within your reporting hierarchy.' });
+          }
+          const isDirectReportToPm = Number(resignation.reporting_manager_id) === Number(actorId);
+          if (!isDirectReportToPm && needsTl && tlNorm !== 'not required' && tlNorm !== 'approved') {
+            await transaction.rollback();
+            return res.status(409).json({ error: 'Team Leader approval is required before PM can revoke this resignation.' });
+          }
+          if (hrNorm !== 'pending') {
+            await transaction.rollback();
+            return res.status(409).json({ error: 'Cannot revoke after HR review has been recorded.' });
+          }
+        }
+      }
+
+      const hasAuditCols = await hasTableColumn(transaction, 'resignations', 'cancellation_type');
+      const hasNotifResId = await hasTableColumn(transaction, 'notifications', 'resignation_id');
+
+      const nextStatus = mode === 'WITHDRAW' ? 'Withdrawn' : 'Revoked';
+      const cancellationType = mode === 'WITHDRAW' ? 'WITHDRAWN' : 'REVOKED';
+      const actorName = req.user?.name || (mode === 'WITHDRAW' ? resignation.employee_name : actorRole) || actorRole;
+
+      const updateReq = new sql.Request(transaction)
+        .input('id', sql.Int, resignationId)
+        .input('overallStatus', sql.NVarChar, nextStatus);
+
+      const updateSets = ['overall_status = @overallStatus', 'updated_at = GETDATE()'];
+      if (hasAuditCols) {
+        updateSets.push(
+          'cancellation_type = @cancellationType',
+          'cancelled_by = @cancelledBy',
+          'cancelled_by_name = @cancelledByName',
+          'cancelled_by_role = @cancelledByRole',
+          'cancellation_reason = @cancellationReason',
+          'cancelled_at = GETDATE()'
+        );
+        updateReq
+          .input('cancellationType', sql.NVarChar, cancellationType)
+          .input('cancelledBy', sql.Int, actorId)
+          .input('cancelledByName', sql.NVarChar, actorName)
+          .input('cancelledByRole', sql.NVarChar, actorRole)
+          .input('cancellationReason', sql.NVarChar, reason);
+      }
+
+      await updateReq.query(`UPDATE resignations SET ${updateSets.join(', ')} WHERE id = @id`);
+
+      if (hasNotifResId) {
+        await new sql.Request(transaction)
+          .input('resId', sql.Int, resignationId)
+          .query('UPDATE notifications SET is_read = 1 WHERE resignation_id = @resId AND is_read = 0');
+      }
+
+      const empName = resignation.employee_name || 'Employee';
+      const recipientsInfo = await getResignationManagerRecipients(transaction, employeeId, actorId);
+
+      if (mode === 'WITHDRAW') {
+        await insertResignationNotification(
+          transaction,
+          employeeId,
+          'Your resignation request has been withdrawn.',
+          resignationId,
+          hasNotifResId
+        );
+        const managerMsg = `Resignation request from ${empName} was withdrawn by the employee. Reason: ${reason}`;
+        for (const mId of recipientsInfo.recipients) {
+          await insertResignationNotification(transaction, mId, managerMsg, resignationId, hasNotifResId);
+        }
+      } else {
+        const empMsg = `Your resignation request was revoked by ${actorRole} (${actorName}). Reason: ${reason}`;
+        await insertResignationNotification(transaction, employeeId, empMsg, resignationId, hasNotifResId);
+        const managerMsg = `Resignation request for ${empName} was revoked by ${actorRole} (${actorName}). Reason: ${reason}`;
+        for (const mId of recipientsInfo.recipients) {
+          await insertResignationNotification(transaction, mId, managerMsg, resignationId, hasNotifResId);
+        }
+      }
+
+      const updatedRes = await new sql.Request(transaction)
+        .input('id', sql.Int, resignationId)
+        .query('SELECT r.*, u.role AS employee_role FROM resignations r LEFT JOIN users u ON r.employee_id = u.id WHERE r.id = @id');
+
+      await transaction.commit();
+      return res.json({
+        success: true,
+        message: mode === 'WITHDRAW' ? 'Resignation withdrawn successfully.' : 'Resignation revoked successfully.',
+        resignation: formatResignationRow(updatedRes.recordset[0])
+      });
+    } catch (err) {
+      await transaction.rollback();
+      throw err;
+    }
+  } catch (err) {
+    console.error(`[RESIGNATION ${mode} ERROR]:`, err);
+    return res.status(500).json({ error: `Failed to ${mode === 'WITHDRAW' ? 'withdraw' : 'revoke'} resignation request.` });
+  }
+};
+
 const handleResignationReview = async (req, res) => {
   const { id } = req.params;
   const {
@@ -16879,9 +17188,9 @@ const handleResignationReview = async (req, res) => {
         requires_tl_approval: needsTl
       });
 
-      if (currentOverall === 'Revoked') {
+      if (currentOverall === 'Revoked' || currentOverall === 'Withdrawn') {
         await transaction.rollback();
-        return res.status(400).json({ error: 'Cannot review a revoked resignation request.' });
+        return res.status(400).json({ error: `Cannot review a ${currentOverall.toLowerCase()} resignation request.` });
       }
 
       if (currentOverall === 'Approved' && normalizedDecision) {
@@ -17029,6 +17338,7 @@ const handleResignationReview = async (req, res) => {
         const newPM = formattedUpdated.pm_status;
         const newHR = formattedUpdated.hr_status;
         const targetEmpId = formattedUpdated.employee_id;
+        const hasNotifResId = await hasTableColumn(transaction, 'notifications', 'resignation_id');
 
         if (normalizedDecision) {
           let notificationMsg = 'Your resignation is in waiting';
@@ -17040,61 +17350,13 @@ const handleResignationReview = async (req, res) => {
             notificationMsg = `Resignation review updated by ${actorRole} (${normalizedDecision}). Status: TL: ${newTL}, PM: ${newPM}, HR: ${newHR}`;
           }
 
-          await new sql.Request(transaction)
-            .input('uid', sql.Int, targetEmpId)
-            .input('msg', sql.NVarChar, notificationMsg)
-            .query("INSERT INTO notifications (target_user_id, message, type, is_read, created_at) VALUES (@uid, @msg, 'Resignation', 0, GETDATE())");
+          await insertResignationNotification(transaction, targetEmpId, notificationMsg, id, hasNotifResId);
         }
 
-        const empResult = await new sql.Request(transaction)
-          .input('userId', sql.Int, targetEmpId)
-          .query('SELECT u.name, u.reporting_manager_id, u.role, m.reporting_manager_id as hierarchy_pm_id FROM users u LEFT JOIN users m ON u.reporting_manager_id = m.id WHERE u.id = @userId');
-
-        if (empResult.recordset.length > 0) {
-          const employee = empResult.recordset[0];
-          const managerId = employee.reporting_manager_id;
-
-          const keyPersonnelResult = await new sql.Request(transaction).query(`
-            SELECT id, role
-            FROM users WITH (NOLOCK)
-            WHERE role LIKE '%CEO%'
-               OR role LIKE '%Founder%'
-               OR role LIKE '%Project Manager%'
-               OR role LIKE '%PM%'
-          `);
-
-          let defaultPmId = null;
-          keyPersonnelResult.recordset.forEach(u => {
-            const r = (u.role || '').toLowerCase();
-            if (r.includes('project manager') || r === 'pm') defaultPmId = u.id;
-          });
-
-          const normalizedRole = (employee.role || '').toLowerCase();
-          const isEmpTL = normalizedRole.includes('lead') || normalizedRole.includes('tl');
-          const projectManagerId = isEmpTL ? managerId : (employee.hierarchy_pm_id || defaultPmId);
-
-          const authResult = await new sql.Request(transaction).query(`
-            SELECT id FROM users
-            WHERE role LIKE '%HR%'
-               OR role LIKE '%Human Resource%'
-               OR role LIKE '%CEO%'
-               OR role LIKE '%Founder%'
-               OR role LIKE '%Admin%'
-               OR role LIKE '%Super%'
-          `);
-          const ccIds = authResult.recordset.map(u => u.id);
-
-          const reviewerId = req.user.id;
-          const managersToNotify = Array.from(new Set([managerId, projectManagerId, ...ccIds]))
-            .filter(mId => mId && mId !== reviewerId && mId !== targetEmpId);
-
-          const managerMsg = `Resignation update for ${employee.name}: TL: ${newTL}, PM: ${newPM}, HR: ${newHR}`;
-          for (const mId of managersToNotify) {
-            await new sql.Request(transaction)
-              .input('mId', sql.Int, mId)
-              .input('msg', sql.NVarChar, managerMsg)
-              .query("INSERT INTO notifications (target_user_id, message, type, is_read, created_at) VALUES (@mId, @msg, 'Resignation', 0, GETDATE())");
-          }
+        const recipientsInfo = await getResignationManagerRecipients(transaction, targetEmpId, req.user.id);
+        const managerMsg = `Resignation update for ${recipientsInfo.employeeName}: TL: ${newTL}, PM: ${newPM}, HR: ${newHR}`;
+        for (const mId of recipientsInfo.recipients) {
+          await insertResignationNotification(transaction, mId, managerMsg, id, hasNotifResId);
         }
       }
 
@@ -17156,7 +17418,7 @@ app.post('/api/resignations', verifyToken, async (req, res) => {
 
     const initialTlStatus = requiresTlApproval(employee.role || req.user?.role || '') ? 'Pending' : 'Not Required';
 
-    await pool.request()
+    const insertRes = await pool.request()
       .input('employee_id', sql.Int, userId)
       .input('resignation_date', sql.Date, resignation_date)
       .input('last_working_day', sql.Date, last_working_day)
@@ -17165,55 +17427,30 @@ app.post('/api/resignations', verifyToken, async (req, res) => {
       .input('tl_status', sql.NVarChar, initialTlStatus)
       .query(`
         INSERT INTO resignations (employee_id, resignation_date, last_working_day, reason, letter_content, tl_status, pm_status, hr_status, overall_status)
+        OUTPUT INSERTED.id
         VALUES (@employee_id, @resignation_date, @last_working_day, @reason, @letter_content, @tl_status, 'Pending', 'Pending', 'Pending')
       `);
+    const createdResignationId = insertRes.recordset?.[0]?.id || null;
+    const hasNotifResId = await hasTableColumn(pool, 'notifications', 'resignation_id');
 
     // Notify employee themselves
-    await pool.request()
-      .input('uid', sql.Int, userId)
-      .query("INSERT INTO notifications (target_user_id, message, type, is_read, created_at) VALUES (@uid, 'Your resignation is submitted successfully and is pending review', 'Resignation', 0, GETDATE())");
+    await insertResignationNotification(
+      pool,
+      userId,
+      'Your resignation is submitted successfully and is pending review',
+      createdResignationId,
+      hasNotifResId
+    );
 
-    // Query managers and HR to notify
-    const managerId = employee.reporting_manager_id;
-    const keyPersonnelResult = await pool.request().query(`
-      SELECT id, role 
-      FROM users WITH (NOLOCK)
-      WHERE role LIKE '%CEO%' 
-         OR role LIKE '%Founder%' 
-         OR role LIKE '%Project Manager%' 
-         OR role LIKE '%PM%'
-    `);
-
-    let ceoId = null;
-    let defaultPmId = null;
-    keyPersonnelResult.recordset.forEach(u => {
-      const r = (u.role || '').toLowerCase();
-      if (r.includes('ceo') || r.includes('founder')) ceoId = u.id;
-      if (r.includes('project manager') || r === 'pm') defaultPmId = u.id;
-    });
-
-    const normalizedRole = (employee.role || '').toLowerCase();
-    const isTL = normalizedRole.includes('lead') || normalizedRole.includes('tl');
-    const projectManagerId = isTL ? managerId : (employee.hierarchy_pm_id || defaultPmId);
-
-    const authResult = await pool.request().query(`
-      SELECT id FROM users 
-      WHERE role LIKE '%HR%' 
-         OR role LIKE '%Human Resource%' 
-         OR role LIKE '%CEO%' 
-         OR role LIKE '%Founder%' 
-         OR role LIKE '%Admin%'
-         OR role LIKE '%Super%'
-    `);
-    const ccIds = authResult.recordset.map(u => u.id);
-
-    const allNotifierIds = Array.from(new Set([managerId, projectManagerId, ...ccIds])).filter(id => id && id !== userId);
-
-    for (const notifierId of allNotifierIds) {
-      await pool.request()
-        .input('targetId', sql.Int, notifierId)
-        .input('msg', sql.NVarChar, `New Resignation Request from ${employee.name}`)
-        .query("INSERT INTO notifications (target_user_id, message, type, is_read, created_at) VALUES (@targetId, @msg, 'Resignation', 0, GETDATE())");
+    const recipientsInfo = await getResignationManagerRecipients(pool, userId, userId);
+    for (const notifierId of recipientsInfo.recipients) {
+      await insertResignationNotification(
+        pool,
+        notifierId,
+        `New Resignation Request from ${recipientsInfo.employeeName}`,
+        createdResignationId,
+        hasNotifResId
+      );
     }
 
     res.json({ success: true, message: 'Resignation submitted successfully. Pending review.' });
@@ -17259,9 +17496,11 @@ app.get(['/api/resignations/team', '/api/resignations/team/:userId'], verifyToke
     const result = await pool.request()
       .input('managerId', sql.Int, userId)
       .query(`
-        SELECT r.*, u.name as employee_name, u.role as employee_role, u.team
+        SELECT r.*, u.name as employee_name, u.role as employee_role, u.team,
+               u.reporting_manager_id, m.reporting_manager_id AS reporting_manager_pm_id
         FROM resignations r
         JOIN users u ON r.employee_id = u.id
+        LEFT JOIN users m ON u.reporting_manager_id = m.id
         WHERE (
           u.reporting_manager_id = @managerId
           OR u.reporting_manager_id IN (SELECT id FROM users WHERE reporting_manager_id = @managerId)
@@ -20916,6 +21155,16 @@ app.get('/api/resignations', verifyToken, async (req, res) => {
 // PUT: Update resignation status or remarks (Approval/Rejection)
 app.put('/api/resignations/:id', verifyToken, handleResignationReview);
 
+// POST: Employee self-withdraw pending resignation
+app.post('/api/resignations/withdraw/:id', verifyToken, (req, res) =>
+  handleResignationCancellation(req, res, 'WITHDRAW')
+);
+
+// POST: Authorized reviewer (TL/PM/HR) revoke pending resignation
+app.post('/api/resignations/revoke/:id', verifyToken, (req, res) =>
+  handleResignationCancellation(req, res, 'REVOKE')
+);
+
 
 // --- SERVICE CERTIFICATE REQUESTS --- //
 
@@ -21756,24 +22005,56 @@ const ensureResignationWorkflowColumns = async (providedPool) => {
           ALTER TABLE resignations ADD hr_approved_at DATETIME NULL;
         IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('resignations') AND name = 'overall_status')
           ALTER TABLE resignations ADD overall_status NVARCHAR(50) NULL;
+        IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('resignations') AND name = 'cancellation_type')
+          ALTER TABLE resignations ADD cancellation_type NVARCHAR(50) NULL;
+        IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('resignations') AND name = 'cancelled_by')
+          ALTER TABLE resignations ADD cancelled_by INT NULL;
+        IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('resignations') AND name = 'cancelled_by_name')
+          ALTER TABLE resignations ADD cancelled_by_name NVARCHAR(255) NULL;
+        IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('resignations') AND name = 'cancelled_by_role')
+          ALTER TABLE resignations ADD cancelled_by_role NVARCHAR(50) NULL;
+        IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('resignations') AND name = 'cancellation_reason')
+          ALTER TABLE resignations ADD cancellation_reason NVARCHAR(MAX) NULL;
+        IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('resignations') AND name = 'cancelled_at')
+          ALTER TABLE resignations ADD cancelled_at DATETIME NULL;
+      END
+      IF EXISTS (SELECT * FROM sys.tables WHERE name = 'notifications')
+      BEGIN
+        IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('notifications') AND name = 'resignation_id')
+          ALTER TABLE notifications ADD resignation_id INT NULL;
       END
     `);
 
-    // Initialize NULL approval statuses without auto-approving incomplete historical records
+    // Initialize NULL approval statuses without inferring TL approval from free-text remarks
     await pool.request().query(`
       IF EXISTS (SELECT * FROM sys.tables WHERE name = 'resignations')
       BEGIN
-        UPDATE resignations
-        SET tl_status = ISNULL(tl_status, 'Pending'),
-            pm_status = ISNULL(pm_status, 'Pending'),
-            hr_status = ISNULL(hr_status, 'Pending')
-        WHERE tl_status IS NULL OR pm_status IS NULL OR hr_status IS NULL;
+        UPDATE r
+        SET tl_status = CASE
+              WHEN r.tl_status IS NOT NULL THEN r.tl_status
+              WHEN LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) NOT LIKE '%junior%'
+               AND LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) NOT LIKE '%intern%'
+               AND (
+                 LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) IN ('teamleader', 'tl')
+                 OR LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) LIKE '%teamlead%'
+                 OR LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) LIKE '%leadengineer%'
+                 OR LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) LIKE '%leadsoftwareengineer%'
+               ) THEN 'Not Required'
+              WHEN r.pm_status = 'Approved' AND r.hr_status = 'Approved' THEN 'Approved'
+              ELSE 'Pending'
+            END,
+            pm_status = ISNULL(r.pm_status, 'Pending'),
+            hr_status = ISNULL(r.hr_status, 'Pending')
+        FROM resignations r
+        LEFT JOIN users u ON r.employee_id = u.id
+        WHERE r.tl_status IS NULL OR r.pm_status IS NULL OR r.hr_status IS NULL;
 
         UPDATE resignations
         SET overall_status = CASE
           WHEN tl_status = 'Revoked' OR pm_status = 'Revoked' OR hr_status = 'Revoked' THEN 'Revoked'
+          WHEN tl_status = 'Withdrawn' OR pm_status = 'Withdrawn' OR hr_status = 'Withdrawn' THEN 'Withdrawn'
           WHEN tl_status = 'Rejected' OR pm_status = 'Rejected' OR hr_status = 'Rejected' THEN 'Rejected'
-          WHEN tl_status = 'Approved' AND pm_status = 'Approved' AND hr_status = 'Approved' THEN 'Approved'
+          WHEN tl_status IN ('Approved', 'Not Required') AND pm_status = 'Approved' AND hr_status = 'Approved' THEN 'Approved'
           ELSE 'Pending'
         END
         WHERE overall_status IS NULL;
