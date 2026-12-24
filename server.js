@@ -22030,42 +22030,6 @@ const ensureResignationWorkflowColumns = async (providedPool) => {
       END
     `);
 
-    // Initialize NULL approval statuses without inferring TL approval from free-text remarks
-    await new sql.Request(transaction).query(`
-      IF EXISTS (SELECT * FROM sys.tables WHERE name = 'resignations')
-      BEGIN
-        UPDATE r
-        SET tl_status = CASE
-              WHEN r.tl_status IS NOT NULL THEN r.tl_status
-              WHEN LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) NOT LIKE '%junior%'
-               AND LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) NOT LIKE '%intern%'
-               AND (
-                 LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) IN ('teamleader', 'tl')
-                 OR LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) LIKE '%teamlead%'
-                 OR LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) LIKE '%leadengineer%'
-                 OR LOWER(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(u.role, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '')) LIKE '%leadsoftwareengineer%'
-               ) THEN 'Not Required'
-              WHEN r.pm_status = 'Approved' AND r.hr_status = 'Approved' THEN 'Approved'
-              ELSE 'Pending'
-            END,
-            pm_status = ISNULL(r.pm_status, 'Pending'),
-            hr_status = ISNULL(r.hr_status, 'Pending')
-        FROM resignations r
-        LEFT JOIN users u ON r.employee_id = u.id
-        WHERE r.tl_status IS NULL OR r.pm_status IS NULL OR r.hr_status IS NULL;
-
-        UPDATE resignations
-        SET overall_status = CASE
-          WHEN tl_status = 'Revoked' OR pm_status = 'Revoked' OR hr_status = 'Revoked' THEN 'Revoked'
-          WHEN tl_status = 'Withdrawn' OR pm_status = 'Withdrawn' OR hr_status = 'Withdrawn' THEN 'Withdrawn'
-          WHEN tl_status = 'Rejected' OR pm_status = 'Rejected' OR hr_status = 'Rejected' THEN 'Rejected'
-          WHEN tl_status IN ('Approved', 'Not Required') AND pm_status = 'Approved' AND hr_status = 'Approved' THEN 'Approved'
-          ELSE 'Pending'
-        END
-        WHERE overall_status IS NULL;
-      END
-    `);
-
     await transaction.commit();
     console.log('✅ Database: 3-level resignation workflow columns initialized');
   } catch (err) {
