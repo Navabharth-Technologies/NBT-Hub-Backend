@@ -21978,9 +21978,14 @@ const ensureUserBlockAndResignedStatus = async (providedPool) => {
 };
 
 const ensureResignationWorkflowColumns = async (providedPool) => {
+  const pool = providedPool || await getPool();
+  const transaction = new sql.Transaction(pool);
+  let txStarted = false;
   try {
-    const pool = providedPool || await getPool();
-    await pool.request().query(`
+    await transaction.begin();
+    txStarted = true;
+
+    await new sql.Request(transaction).query(`
       IF EXISTS (SELECT * FROM sys.tables WHERE name = 'resignations')
       BEGIN
         IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('resignations') AND name = 'tl_status')
@@ -22026,7 +22031,7 @@ const ensureResignationWorkflowColumns = async (providedPool) => {
     `);
 
     // Initialize NULL approval statuses without inferring TL approval from free-text remarks
-    await pool.request().query(`
+    await new sql.Request(transaction).query(`
       IF EXISTS (SELECT * FROM sys.tables WHERE name = 'resignations')
       BEGIN
         UPDATE r
@@ -22060,9 +22065,19 @@ const ensureResignationWorkflowColumns = async (providedPool) => {
         WHERE overall_status IS NULL;
       END
     `);
+
+    await transaction.commit();
     console.log('✅ Database: 3-level resignation workflow columns initialized');
   } catch (err) {
+    if (txStarted) {
+      try {
+        await transaction.rollback();
+      } catch (rollbackErr) {
+        console.error('❌ Failed to rollback resignation workflow columns migration:', rollbackErr.message);
+      }
+    }
     console.error('❌ Failed to initialize resignation workflow columns:', err.message);
+    throw err;
   }
 };
 
