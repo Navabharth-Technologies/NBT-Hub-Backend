@@ -22101,8 +22101,13 @@ getPool().then(async (pool) => {
     console.log(BANNER);
   }
 
-  const runMigration = async (name, fn) => {
-    try { await fn(pool); } catch (err) { Log.error('Migration', `Failed: ${name}`, err.message); }
+  const runMigration = async (name, fn, { fatal = false } = {}) => {
+    try {
+      await fn(pool);
+    } catch (err) {
+      Log.error('Migration', `Failed: ${name}`, err.message);
+      if (fatal) throw err;
+    }
   };
 
   if (process.env.NODE_APP_INSTANCE === '0' || process.env.NODE_APP_INSTANCE === undefined) {
@@ -22118,7 +22123,7 @@ getPool().then(async (pool) => {
     await runMigration('WelcomeColumns', ensureWelcomeSentColumns);
     await runMigration('JobApplicationsColumns', ensureJobApplicationsColumns);
     await runMigration('UserBlockStatus', ensureUserBlockAndResignedStatus);
-    await runMigration('ResignationWorkflowColumns', ensureResignationWorkflowColumns);
+    await runMigration('ResignationWorkflowColumns', ensureResignationWorkflowColumns, { fatal: true });
     await runMigration('Indexes', initializeDatabaseIndexes);
   }
   app.listen(PORT, '0.0.0.0', () => {
