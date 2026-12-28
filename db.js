@@ -85,6 +85,16 @@ async function getPool() {
             return pool;
         } catch (err) {
             console.error('❌ DATABASE CONNECTION FAILED:', err.message);
+            console.error('[DB] Diagnostic:', JSON.stringify({
+                name: err.name || null,
+                code: err.code || null,
+                originalCode: err.originalError?.code || null,
+                originalErrno: err.originalError?.errno ?? null,
+                originalMessage: err.originalError?.message || null,
+                connectTimeoutMs: dbConfig.options?.connectTimeout ?? null,
+                encrypt: Boolean(dbConfig.options?.encrypt),
+                trustServerCertificate: Boolean(dbConfig.options?.trustServerCertificate)
+            }));
             pool = null;
             poolPromise = null; // Reset promise so next call can retry
             throw err;
