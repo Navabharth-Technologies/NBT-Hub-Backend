@@ -1229,12 +1229,14 @@ const getVerifiedUser = async (token) => {
 
     let currentVersion = 0;
     let currentStatus = null;
+    let currentIsBlocked = false;
     if (cached && cached.expiry > now) {
       currentVersion = cached.version;
       currentStatus = cached.status;
+      currentIsBlocked = Boolean(cached.isBlocked);
     } else {
       const queryStr = table === 'users'
-        ? `SELECT token_version, status FROM users WHERE id = @id`
+        ? `SELECT token_version, status, ISNULL(is_blocked, 0) AS is_blocked FROM users WHERE id = @id`
         : `SELECT token_version FROM ${table} WHERE id = @id`;
 
       const result = await pool.request()
@@ -1248,8 +1250,15 @@ const getVerifiedUser = async (token) => {
 
       currentVersion = result.recordset[0].token_version || 0;
       currentStatus = result.recordset[0].status || null;
-      // Cache token version and status for 5 seconds (5000ms) to make parallel requests extremely fast
-      tokenVersionCache.set(cacheKey, { version: currentVersion, status: currentStatus, expiry: now + 5000 });
+      const rawBlocked = result.recordset[0].is_blocked;
+      currentIsBlocked = rawBlocked === true || rawBlocked === 1 || String(rawBlocked) === 'true';
+      // Cache token version, status, and block state for 5 seconds (5000ms) to make parallel requests extremely fast
+      tokenVersionCache.set(cacheKey, { version: currentVersion, status: currentStatus, isBlocked: currentIsBlocked, expiry: now + 5000 });
+    }
+
+    if (table === 'users' && currentIsBlocked) {
+      Log.auth(`Blocked Account access attempt: User ID ${decoded.id}`, 'This user account has been blocked.');
+      return { user: null, reason: 'account_blocked' };
     }
 
     if (table === 'users' && currentStatus === 'Resigned') {
@@ -1304,6 +1313,8 @@ const verifyToken = async (req, res, next) => {
       message = 'Your account could not be found. Please contact your administrator.';
     } else if (reason === 'account_deactivated') {
       message = 'Your account has been deactivated due to resignation. Please contact HR.';
+    } else if (reason === 'account_blocked') {
+      message = 'Your account has been blocked. Please contact HR or your administrator.';
     } else if (reason === 'token_expired') {
       message = 'Your session has expired. Please log in again.';
     } else if (reason === 'token_invalid') {
@@ -1735,7 +1746,7 @@ app.post('/api/login', async (req, res) => {
     // Find user by email â€” only select needed fields
     let userResult = await pool.request()
       .input('email', sql.NVarChar, email)
-      .query('SELECT id, name, email, password, role, phone_number, profile_picture, about_me, team, joining_date, token_version, status FROM users WHERE email = @email');
+      .query('SELECT id, name, email, password, role, phone_number, profile_picture, about_me, team, joining_date, token_version, status, ISNULL(is_blocked, 0) AS is_blocked FROM users WHERE email = @email');
 
     let user;
     let userType = 'employee';
@@ -1778,6 +1789,14 @@ app.post('/api/login', async (req, res) => {
       }
     } else {
       user = userResult.recordset[0];
+      const isUserBlocked = user.is_blocked === true || user.is_blocked === 1 || String(user.is_blocked) === 'true' || String(user.about_me || '').includes('[ACCESS_BLOCKED]');
+      if (isUserBlocked) {
+        return res.status(403).json({
+          error: 'Account Blocked',
+          message: 'Your account has been blocked. Please contact HR or your administrator.',
+          is_blocked: true
+        });
+      }
       if (user.status === 'Resigned') {
         const reactivated = await checkAndReactivateUserIfResignationDeleted(pool, user.id);
         if (reactivated) {
@@ -6447,9 +6466,9 @@ app.get('/api/employees/birthdays', fetchBirthdaysAsJSON);
  */
 app.put('/api/admin/employees/:id/access', verifyToken, async (req, res) => {
   const role = (req.user.role || '').toLowerCase();
-  const isAuthorized = isPMRole(role) || isHRRole(role) || role.includes('admin') || role.includes('ceo') || role.includes('hr') || role.includes('human') || role.includes('project') || role.includes('pm');
+  const isAuthorized = (role === 'pm' || role.includes('project manager') || role.includes('projectmanager')) && !isHRRole(role);
   if (!isAuthorized) {
-    return res.status(403).json({ error: 'Unauthorized: Only Project Manager or HR can manage employee access.' });
+    return res.status(403).json({ error: 'Unauthorized: Only Project Manager can manage employee access.' });
   }
 
   const employeeId = sanitizeNumericId(req.params.id);
@@ -6506,7 +6525,7 @@ app.put('/api/admin/employees/:id/access', verifyToken, async (req, res) => {
       } else {
         await pool.request()
           .input('id', sql.Int, employeeId)
-          .query("UPDATE users SET is_blocked = 0, status = 'Active' WHERE id = @id");
+          .query('UPDATE users SET is_blocked = 0 WHERE id = @id');
       }
     } else {
       // Graceful fallback: store [ACCESS_BLOCKED] in about_me and increment token_version
@@ -6527,11 +6546,12 @@ app.put('/api/admin/employees/:id/access', verifyToken, async (req, res) => {
           .input('id', sql.Int, employeeId)
           .query(`
             UPDATE users 
-            SET status = 'Active', about_me = REPLACE(ISNULL(about_me, ''), '[ACCESS_BLOCKED] ', '')
+            SET about_me = REPLACE(ISNULL(about_me, ''), '[ACCESS_BLOCKED] ', '')
             WHERE id = @id
           `);
       }
     }
+    tokenVersionCache.delete(`employee_${employeeId}`);
 
     // Determine actor: HR or Project Manager
     let actorRole = 'the Project Manager';
@@ -6588,7 +6608,7 @@ app.put('/api/admin/employees/:id/access', verifyToken, async (req, res) => {
     lastAllUsersCacheUpdate = 0;
 
     Log.success('Access Management', `Employee ID ${employeeId} access updated to ${action.toUpperCase()}ED by ${req.user.name}`);
-    const finalStatus = isBlockAction ? currentStatus : 'Active';
+    const finalStatus = currentStatus;
     res.json({
       success: true,
       employeeId,
