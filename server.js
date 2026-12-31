@@ -6514,7 +6514,7 @@ app.put('/api/admin/employees/:id/access', verifyToken, async (req, res) => {
     const empRecord = empUserRes.recordset[0];
     const empName = empRecord.name || `Employee #${employeeId}`;
     const empCode = empRecord.id || employeeId;
-    const currentStatus = empRecord.status; // Preserve employment/resignation status!
+    const currentStatus = empRecord.status; // Preserve on block; reinstate to Active on unblock
     const isBlockAction = action === 'block';
 
     if (hasIsBlockedCol) {
@@ -6525,7 +6525,7 @@ app.put('/api/admin/employees/:id/access', verifyToken, async (req, res) => {
       } else {
         await pool.request()
           .input('id', sql.Int, employeeId)
-          .query('UPDATE users SET is_blocked = 0 WHERE id = @id');
+          .query("UPDATE users SET is_blocked = 0, status = 'Active' WHERE id = @id");
       }
     } else {
       // Graceful fallback: store [ACCESS_BLOCKED] in about_me and increment token_version
@@ -6546,7 +6546,8 @@ app.put('/api/admin/employees/:id/access', verifyToken, async (req, res) => {
           .input('id', sql.Int, employeeId)
           .query(`
             UPDATE users 
-            SET about_me = REPLACE(ISNULL(about_me, ''), '[ACCESS_BLOCKED] ', '')
+            SET status = 'Active',
+                about_me = REPLACE(ISNULL(about_me, ''), '[ACCESS_BLOCKED] ', '')
             WHERE id = @id
           `);
       }
@@ -6608,7 +6609,7 @@ app.put('/api/admin/employees/:id/access', verifyToken, async (req, res) => {
     lastAllUsersCacheUpdate = 0;
 
     Log.success('Access Management', `Employee ID ${employeeId} access updated to ${action.toUpperCase()}ED by ${req.user.name}`);
-    const finalStatus = currentStatus;
+    const finalStatus = isBlockAction ? currentStatus : 'Active';
     res.json({
       success: true,
       employeeId,
