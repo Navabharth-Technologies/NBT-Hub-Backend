@@ -2525,8 +2525,10 @@ app.put('/api/hr-personnel/:id/resign', verifyToken, async (req, res) => {
                   token_version = ISNULL(token_version, 0) + 1
               WHERE id = @uid`);
 
-    // Invalidate token cache for this user
+    // Invalidate token cache and users list cache for this user
     tokenVersionCache.delete(`employee_${user_id}`);
+    allUsersCache = null;
+    lastAllUsersCacheUpdate = 0;
 
     // 2. Mark hr_personnel record as resigned â€” NEVER deleted
     await pool.request()
@@ -6525,7 +6527,16 @@ app.put('/api/admin/employees/:id/access', verifyToken, async (req, res) => {
       } else {
         await pool.request()
           .input('id', sql.Int, employeeId)
-          .query("UPDATE users SET is_blocked = 0, status = 'Active' WHERE id = @id");
+          .query(`
+            UPDATE users
+            SET is_blocked = 0,
+                status = 'Active',
+                about_me = CASE
+                  WHEN about_me LIKE '%[ACCESS_BLOCKED]%' THEN LTRIM(REPLACE(REPLACE(about_me, '[ACCESS_BLOCKED] ', ''), '[ACCESS_BLOCKED]', ''))
+                  ELSE about_me
+                END
+            WHERE id = @id
+          `);
       }
     } else {
       // Graceful fallback: store [ACCESS_BLOCKED] in about_me and increment token_version
